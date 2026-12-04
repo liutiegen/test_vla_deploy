@@ -32,6 +32,9 @@ def mode_preflight() -> int:
     import importlib
 
     out_dir, data_dir = _dirs()
+    # must exist before any libero import; the k8s manifests point it at /tmp
+    os.environ.setdefault("LIBERO_CONFIG_PATH", "/tmp/vlasim/libero")
+    os.makedirs(os.environ["LIBERO_CONFIG_PATH"], exist_ok=True)
     checks: list[dict] = []
 
     def chk(name: str, fn):
@@ -55,6 +58,10 @@ def mode_preflight() -> int:
         return f"vllm {vllm.__version__}, OpenVLAForActionPrediction registered"
 
     def _sim():
+        # config first: `import libero.libero` calls input() when it is missing
+        from sim.libero_runner import _write_libero_config
+        _write_libero_config(os.environ.get("ASSETS_DIR", "/data/assets"),
+                             os.environ["LIBERO_CONFIG_PATH"])
         import mujoco
         import robosuite
         from libero.libero.envs import OffScreenRenderEnv  # noqa: F401
@@ -121,21 +128,23 @@ def mode_preflight() -> int:
     chk("libero_assets", _assets)
     chk("output_writable", _writable)
 
-    # bddl + init states shipped inside the libero wheel
+    # bddl + init states shipped inside the libero wheel; the config must be
+    # written before the import, because the module body calls input()
     def _bddl():
-        from libero.libero import get_libero_path, set_libero_default_path
-        cfgdir = os.path.join(out_dir, ".libero")
-        os.makedirs(cfgdir, exist_ok=True)
-        import yaml
-        from libero.libero import get_default_path_dict
-        yaml.dump(get_default_path_dict(), open(os.path.join(cfgdir, "config.yaml"), "w"))
+        from libero.libero import get_libero_path
+        cfgdir = os.environ["LIBERO_CONFIG_PATH"]
+        R._write_libero_config(os.environ.get("ASSETS_DIR", "/data/assets"), cfgdir)
         p = get_libero_path("bddl_files")
         n_bddl = sum(1 for _, _, fs in os.walk(p) for f in fs if f.endswith(".bddl"))
+        n_init = sum(1 for _, _, fs in os.walk(get_libero_path("init_states"))
+                     for f in fs if f.endswith(".pruned_init"))
         if n_bddl < 100:
             raise FileNotFoundError(f"only {n_bddl} bddl files under {p}")
-        return f"{n_bddl} bddl files"
+        if n_init < 100:
+            raise FileNotFoundError(f"only {n_init} init-state files")
+        return f"{n_bddl} bddl files, {n_init} init-state files"
 
-    os.environ["LIBERO_CONFIG_PATH"] = os.path.join(out_dir, ".libero")
+    from sim import libero_runner as R
     chk("bddl_files", _bddl)
 
     gpu = {}

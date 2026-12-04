@@ -70,26 +70,47 @@ class EpisodeResult:
         }
 
 
-def _configure_libero_paths(assets_dir: str, config_dir: str) -> None:
-    """Point LIBERO at the staged assets and skip its interactive first-run.
+def _write_libero_config(assets_dir: str, config_dir: str) -> str:
+    """Write LIBERO's config.yaml WITHOUT importing libero.
 
-    ``import libero.libero`` asks for input() when ``~/.libero/config.yaml`` is
-    missing -- inside a container that is an immediate EOFError. Writing the
-    config first makes the module import a pure filesystem operation, and an
-    explicit ``assets`` entry stops it from reaching for the Hub (which is
-    unreachable from the cluster).
+    ``libero.libero``'s module body calls ``input()`` when the config file is
+    missing, so the config must exist before the first import -- otherwise the
+    import raises EOFError inside a container. ``find_spec`` locates the package
+    without executing it, which is the only way to learn the paths that early.
+
+    An explicit ``assets`` entry also stops LIBERO from reaching for the Hub,
+    which the cluster has no egress for.
     """
+    import importlib.util
+
     import yaml
 
-    from libero.libero import get_default_path_dict
-
+    spec = importlib.util.find_spec("libero")
+    if spec is None or not spec.origin:
+        raise ImportError("libero is not installed")
+    root = os.path.join(os.path.dirname(spec.origin), "libero")
     os.makedirs(config_dir, exist_ok=True)
+    paths = {
+        "benchmark_root": root,
+        "bddl_files": os.path.join(root, "bddl_files"),
+        "init_states": os.path.join(root, "init_files"),
+        "datasets": os.path.join(root, "..", "datasets"),
+        "assets": assets_dir,
+    }
     cfg_path = os.path.join(config_dir, "config.yaml")
-    paths = get_default_path_dict()
-    paths["assets"] = assets_dir
     with open(cfg_path, "w") as f:
         yaml.dump(paths, f)
-    log(f"libero config -> {cfg_path} (assets={assets_dir})")
+    os.environ["LIBERO_CONFIG_PATH"] = config_dir
+    log(f"libero config -> {cfg_path} (assets={assets_dir}, "
+        f"bddl_exists={os.path.isdir(paths['bddl_files'])})")
+    if not os.path.isdir(paths["bddl_files"]):
+        raise FileNotFoundError(f"bddl_files not found under {root}")
+    return cfg_path
+
+
+# kept for callers that used the old name
+def _configure_libero_paths(assets_dir: str, config_dir: str) -> None:
+    _write_libero_config(assets_dir, config_dir)
 
 
 def build_env(task, resolution: int = 256):

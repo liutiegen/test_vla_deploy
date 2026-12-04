@@ -54,6 +54,29 @@ RUN pip3 install --no-cache-dir -i ${PIP_INDEX} \
 RUN pip3 install --no-cache-dir -i ${PIP_INDEX} "hf-libero==0.1.5"
 
 # ---- assertions: fail the build, not a GPU-hour ----------------------------
+# LIBERO's package __init__ calls input() when ~/.libero/config.yaml is absent,
+# which inside a build container is an immediate EOFError. Write the config
+# first, locating the package with find_spec (which does NOT execute it), so the
+# import below is a pure filesystem operation.
+RUN python3 - <<'PY'
+import importlib.util, os, yaml
+spec = importlib.util.find_spec("libero")
+root = os.path.join(os.path.dirname(spec.origin), "libero")
+cfg_dir = os.environ.get("LIBERO_CONFIG_PATH", "/tmp/.libero")
+os.makedirs(cfg_dir, exist_ok=True)
+paths = {
+    "benchmark_root": root,
+    "bddl_files": os.path.join(root, "bddl_files"),
+    "init_states": os.path.join(root, "init_files"),
+    "datasets": os.path.join(root, "..", "datasets"),
+    "assets": os.path.join(root, "assets"),
+}
+with open(os.path.join(cfg_dir, "config.yaml"), "w") as f:
+    yaml.dump(paths, f)
+print("libero config written:", cfg_dir, {k: os.path.exists(v) for k, v in paths.items()})
+assert os.path.isdir(paths["bddl_files"]), "bddl_files missing from the wheel"
+PY
+
 # A build that merely "installs" can still be unusable: MuJoCo needs a GL
 # backend that actually initialises, and vLLM's OpenVLA wrapper needs the exact
 # timm model ids. Both are asserted here with the real code path.
