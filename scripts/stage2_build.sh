@@ -40,8 +40,12 @@ say "1. base image satisfies strategy.pull_base_image (already mirrored)"
 # (docker.m.daocloud.io/vllm/vllm-openai:v0.34.0 -> test-llm-compressor/test:v0.34.0).
 # There is no API to "pull an arbitrary image"; asserting the mirror is present is
 # the honest form of this step, and the rule id is recorded for traceability.
-BASE_REPO=$(aliyun cr list-repository --instance-id "$ACR_INSTANCE" --repo-namespace-name test-llm-compressor \
-            --region "$REGION" 2>/dev/null | jq -r '.Repositories[]?|select(.RepoName=="test")|.RepoId')
+# Direct lookup by name. Listing the namespace and filtering client-side reads a
+# partial page as "repo missing" -- the list API returned 6 of 6 repos on one call
+# and an incomplete page on another, which failed this check for a repo that exists.
+BASE_REPO=$(aliyun cr list-repository --instance-id "$ACR_INSTANCE" --repo-name test \
+            --repo-namespace-name test-llm-compressor --region "$REGION" 2>/dev/null \
+            | jq -r '.Repositories[]?|select(.RepoName=="test")|.RepoId' | head -1)
 [[ -n "$BASE_REPO" ]] || die "repo test-llm-compressor/test not found"
 BASE_DIGEST=$(aliyun cr list-repo-tag --instance-id "$ACR_INSTANCE" --repo-id "$BASE_REPO" \
               --region "$REGION" 2>/dev/null | jq -r '.Images[]?|select(.Tag=="v0.34.0")|.Digest')

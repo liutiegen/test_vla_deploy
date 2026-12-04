@@ -100,7 +100,7 @@ else
 fi
 
 say "6. base image already mirrored (vLLM 0.34.0, carries torch 2.14 + CUDA 13)"
-BASE_REPO=$(aliyun cr list-repository --instance-id "$ACR_INSTANCE" --repo-namespace-name test-llm-compressor --region "$REGION" 2>/dev/null | jq -r '.Repositories[]?|select(.RepoName=="test")|.RepoId')
+BASE_REPO=$(aliyun cr list-repository --instance-id "$ACR_INSTANCE" --repo-name test --repo-namespace-name test-llm-compressor --region "$REGION" 2>/dev/null | jq -r '.Repositories[]?|select(.RepoName=="test")|.RepoId' | head -1)
 if [[ -n "$BASE_REPO" ]]; then
   if aliyun cr list-repo-tag --instance-id "$ACR_INSTANCE" --repo-id "$BASE_REPO" --region "$REGION" 2>/dev/null \
       | jq -e '[.Images[]?|select(.Tag=="v0.34.0")]|length>=1' >/dev/null 2>&1; then
