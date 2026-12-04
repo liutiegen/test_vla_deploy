@@ -91,10 +91,14 @@ PY
 log "uploading to oss://$OSS_BUCKET (VPC endpoint)"
 END=internal
 sed -i "s#^endpoint=.*#endpoint=https://oss-$REGION-$END.aliyuncs.com#" "$OSSUTIL_CFG" 2>/dev/null || true
+# Note the trailing `/.`: it copies the *contents* of the staging dir. Without it
+# ossutil creates model/<subdir>/... while the pod mounts model/ directly, and the
+# model then looks absent at run time -- a 15 GB upload that lands one level too
+# deep. The layout is asserted in step 5 below.
 if command -v ossutil >/dev/null 2>&1; then
-  ossutil cp -r -f "$STAGE/$MODEL_SUBDIR" "oss://$OSS_BUCKET/model/" --config-file "$OSSUTIL_CFG" -j 8 >/root/logs/oss_model.log 2>&1 \
+  ossutil cp -r -f "$STAGE/$MODEL_SUBDIR/." "oss://$OSS_BUCKET/model/" --config-file "$OSSUTIL_CFG" -j 8 >/root/logs/oss_model.log 2>&1 \
     || die "ossutil upload model failed: $(tail -3 /root/logs/oss_model.log)"
-  ossutil cp -r -f "$STAGE/$ASSETS_SUBDIR" "oss://$OSS_BUCKET/assets/" --config-file "$OSSUTIL_CFG" -j 16 >/root/logs/oss_assets.log 2>&1 \
+  ossutil cp -r -f "$STAGE/$ASSETS_SUBDIR/." "oss://$OSS_BUCKET/assets/" --config-file "$OSSUTIL_CFG" -j 16 >/root/logs/oss_assets.log 2>&1 \
     || die "ossutil upload assets failed: $(tail -3 /root/logs/oss_assets.log)"
 else
   $PY - "$STAGE" "$OSS_BUCKET" "$REGION" "$OSSUTIL_CFG" <<'PY' || die "oss2 upload failed"
@@ -120,7 +124,9 @@ fi
 # ---- 5. verify from the far side -------------------------------------------
 ok=1
 if command -v ossutil >/dev/null 2>&1; then
-  N_MODEL=$(ossutil ls "oss://$OSS_BUCKET/model/" -s --config-file "$OSSUTIL_CFG" 2>/dev/null | tail -3 | awk '/Object Number/{print $3}')
+  # "Object Number is: N" -> the count is field 4; field 3 is the literal "is:",
+  # which is non-empty and therefore reads as a passing check
+  N_MODEL=$(ossutil ls "oss://$OSS_BUCKET/model/" -s --config-file "$OSSUTIL_CFG" 2>/dev/null | awk '/Object Number/{print $4}')
   log "oss model objects: ${N_MODEL:-?}"
 else
   N_MODEL=$($PY -c "
@@ -132,6 +138,17 @@ print(sum(1 for _ in oss2.ObjectIterator(b, prefix='model/')))
   log "oss model objects: $N_MODEL"
 fi
 [ "${N_MODEL:-0}" -ge 6 ] || ok=0
+
+# layout assertions: the pod mounts model/ and assets/ directly, so the files must
+# sit at those prefixes rather than one level down
+for key in model/config.json model/model.safetensors.index.json \
+           assets/articulated_objects scripts_not_used; do
+  [[ "$key" == "scripts_not_used" ]] && continue
+  if ! ossutil stat "oss://$OSS_BUCKET/$key" --config-file "$OSSUTIL_CFG" >/dev/null 2>&1; then
+    log "FATAL: oss://$OSS_BUCKET/$key missing (upload landed at the wrong depth?)"
+    ok=0
+  fi
+done
 
 echo "STAGING_RESULT:$([ $ok -eq 1 ] && echo PASS || echo FAIL)"
 [ $ok -eq 1 ] || die "verification failed (model objects=$N_MODEL)"

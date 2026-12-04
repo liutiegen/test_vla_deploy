@@ -38,6 +38,9 @@ OSS_SECRET = "oss-ak"
 
 # ---- model / dataset -------------------------------------------------------
 MODEL_ID = "openvla/openvla-7b-finetuned-libero-object"
+# OSS layout: the upload puts the shards directly under model/ and the asset tree
+# directly under assets/, so the pod mounts those two prefixes as they are. The
+# value only names the HF subdir on the staging node.
 MODEL_SUBDIR = "openvla-7b-finetuned-libero-object"
 ASSETS_REPO = "lerobot/libero-assets"
 ASSETS_SUBDIR = "libero-assets"

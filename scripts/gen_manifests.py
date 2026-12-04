@@ -179,8 +179,9 @@ def main() -> int:
     common_env = {
         "DATA_DIR": "/data",
         "OUT_DIR": "/output",
-        "MODEL_DIR": f"/data/model/{C.MODEL_SUBDIR}",
-        "ASSETS_DIR": f"/data/assets/{C.ASSETS_SUBDIR}",
+        # exactly the OSS prefixes (see stage_inputs_remote.sh): model/ and assets/
+        "MODEL_DIR": "/data/model",
+        "ASSETS_DIR": "/data/assets",
         "TASK_SUITE": args.task_suite,
         # MuJoCo renders through EGL on the GPU node; /tmp is an emptyDir so the
         # libero config written at import time lands somewhere writable
