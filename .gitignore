@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+logs/
+artifacts/
+checklists/
+k8s/gen/
