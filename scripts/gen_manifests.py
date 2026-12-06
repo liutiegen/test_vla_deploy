@@ -191,6 +191,9 @@ def main() -> int:
         "MUJOCO_GL": "egl",
         "LIBERO_CONFIG_PATH": "/tmp/vlasim/libero",
         "HF_HOME": "/tmp/vlasim/hf",
+        # the LIBERO checkpoints were fine-tuned with 90%-area random crops, so the
+        # centre 90% crop at test time is part of the input contract, not a tweak
+        "CENTER_CROP": "1",
     }
 
     files = {}

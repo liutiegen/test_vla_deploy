@@ -203,7 +203,8 @@ def mode_probe() -> int:
         # one short rollout (3 steps) to prove env.step(action) is accepted
         summary = R.run_suite(policy, task_suite_name=suite, num_trials=1,
                               max_steps=3, num_steps_wait=0, out_dir=out_dir,
-                              assets_dir=assets_dir)
+                              assets_dir=assets_dir,
+                              center_crop=os.environ.get("CENTER_CROP", "1") == "1")
         write_json(os.path.join(out_dir, "probe.json"),
                    {"prediction": info, "rollout": {k: summary[k] for k in
                     ("episodes", "successes", "wall_s", "videos")}})
@@ -245,6 +246,7 @@ def mode_rollout() -> int:
             policy, task_suite_name=suite, num_trials=trials, max_steps=max_steps,
             num_steps_wait=config.NUM_STEPS_WAIT, out_dir=out_dir,
             assets_dir=assets_dir, on_episode=_on_episode,
+            center_crop=os.environ.get("CENTER_CROP", "1") == "1",
         )
         write_json(os.path.join(out_dir, "summary.json"), summary)
         st.ok(success_rate=summary["success_rate"], episodes=summary["episodes"],

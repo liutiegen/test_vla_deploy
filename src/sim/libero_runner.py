@@ -149,24 +149,46 @@ def build_env(task, resolution: int = 256):
     return env
 
 
-def preprocess_image(img: np.ndarray, size: int = 224) -> np.ndarray:
+def preprocess_image(img: np.ndarray, size: int = 224, center_crop: bool = True) -> np.ndarray:
     """Agent-view -> model input, matching OpenVLA's training distribution.
 
-    The reference eval script JPEG round-trips and Lanczos-resizes through
-    tensorflow purely to imitate the RLDS builder. A direct PIL resize plus a
-    rome round-trip is the same transformation without a 600 MB dependency, and
-    the 180 degree flip is not cosmetic: without it the policy sees a scene
-    rotated by 180 deg and every rollout fails.
+    Three transformations, each of which is load-bearing:
+
+    1. 180 degree flip. LIBERO's agentview frame is upside down relative to what
+       the policy saw during fine-tuning; without the flip the scene is rotated
+       and every rollout fails.
+    2. Center crop to 90% area, then resize. The LIBERO checkpoints were trained
+       with a random 90%-area crop as augmentation, so at test time the centre 90%
+       crop is what keeps the input in distribution. The reference eval script
+       passes `--center_crop True` for every LIBERO suite and calls it important
+       (README: "Setting --center_crop True is important"). Note that the crop is
+       by *area*, so each side shrinks by sqrt(0.9), not 0.9.
+    3. JPEG round-trip + Lanczos resize, which imitates the RLDS dataset builder.
+       Done with PIL instead of tensorflow to keep the image dependency small.
     """
+    import io
+
     from PIL import Image
 
     flip = img[::-1, ::-1]
-    return np.asarray(Image.fromarray(flip).resize((size, size), Image.BICUBIC))
+    pil = Image.fromarray(flip)
+    if center_crop:
+        w, h = pil.size
+        scale = float(np.sqrt(0.9))
+        cw, ch = int(round(w * scale)), int(round(h * scale))
+        left, top = (w - cw) // 2, (h - ch) // 2
+        pil = pil.crop((left, top, left + cw, top + ch))
+    pil = pil.resize((size, size), Image.LANCZOS)
+    # JPEG round-trip: the policy was trained on JPEG-decoded frames
+    buf = io.BytesIO()
+    pil.save(buf, format="JPEG", quality=95)
+    buf.seek(0)
+    return np.asarray(Image.open(buf).convert("RGB"))
 
 
 def run_suite(policy: Policy, *, task_suite_name: str, num_trials: int,
               max_steps: int, num_steps_wait: int, out_dir: str,
-              assets_dir: str, video_fps: int = 20,
+              assets_dir: str, video_fps: int = 20, center_crop: bool = True,
               on_episode=None) -> dict[str, Any]:
     """Run ``num_trials`` rollouts per task and write per-episode MP4s.
 
@@ -224,7 +246,7 @@ def run_suite(policy: Policy, *, task_suite_name: str, num_trials: int,
                         step += 1
                         continue
 
-                    img = preprocess_image(obs["agentview_image"])
+                    img = preprocess_image(obs["agentview_image"], center_crop=center_crop)
                     frames.append(img)
                     action = np.asarray(policy.act(img, instruction), dtype=np.float64)
                     if action.shape != (7,):
@@ -284,6 +306,7 @@ def run_suite(policy: Policy, *, task_suite_name: str, num_trials: int,
         "num_trials_per_task": num_trials,
         "max_steps": max_steps,
         "num_steps_wait": num_steps_wait,
+        "center_crop": center_crop,
         "episodes": total,
         "successes": ok,
         "success_rate": round(ok / max(1, total), 4),
