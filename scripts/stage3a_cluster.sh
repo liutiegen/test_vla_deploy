@@ -30,16 +30,41 @@ die()  { printf '\033[31mFAIL: %s\033[0m\n' "$*" >&2
 save() { grep -q "^$1=" "$STATE" 2>/dev/null && sed -i "s|^$1=.*|$1=$2|" "$STATE" || echo "$1=$2" >> "$STATE"; }
 load() { grep "^$1=" "$STATE" 2>/dev/null | tail -1 | cut -d= -f2-; }
 
+GPU_TYPES_STOCKED="$(load GPU_TYPES_STOCKED)"
 say "1. GPU stock at $ZONE (re-read now: stock moves by the hour)"
+# Distinguish "API call failed" from "no stock". An earlier version piped the
+# response straight into jq, so a transient API error produced an empty string and
+# was reported as no-stock -- which would have silently blocked the run while
+# gn7i sat available in this very zone. Fetch to a file, validate it parses, then
+# filter.
 WANT=$("$PY" -c "import sys;sys.path.insert(0,'$ROOT/src');from common.config import GPU_INSTANCE_TYPES as T;print(','.join(T))")
-STOCK=$(aliyun ecs describe-available-resource --biz-region-id "$REGION" --region "$REGION" \
-  --destination-resource InstanceType --instance-charge-type PostPaid --zone-id "$ZONE" 2>/dev/null \
-  | jq -r --arg w "$WANT" '($w|split(",")) as $want
-      | [.AvailableZones.AvailableZone[].AvailableResources.AvailableResource[]
-         .SupportedResources.SupportedResource[]?
-         | select(.Value as $v | $want | index($v)) | select(.Status=="Available") | .Value] | unique | join(",")')
-log "configured=$WANT stocked=${STOCK:-none}"
-[[ -n "$STOCK" ]] || die "no stock for $WANT at $ZONE"
+STOCK=""
+for attempt in 1 2 3 4 5; do
+  if aliyun ecs describe-available-resource --biz-region-id "$REGION" --region "$REGION" \
+       --destination-resource InstanceType --instance-charge-type PostPaid \
+       --zone-id "$ZONE" 2>/dev/null > "$ART/available_resource_$ZONE.json"; then
+    if "$PY" -c "import json;json.load(open('$ART/available_resource_$ZONE.json'))" 2>/dev/null; then
+      STOCK=$("$PY" - "$ART/available_resource_$ZONE.json" "$WANT" <<'PYG'
+import json, sys
+path, want = sys.argv[1], set(sys.argv[2].split(","))
+d = json.load(open(path))
+out = set()
+for z in d.get("AvailableZones", {}).get("AvailableZone", []):
+    for ar in z.get("AvailableResources", {}).get("AvailableResource", []):
+        for sr in ar.get("SupportedResources", {}).get("SupportedResource", []):
+            if sr.get("Value") in want and sr.get("Status") == "Available":
+                out.add(sr["Value"])
+print(",".join(sorted(out)))
+PYG
+)
+      [[ -n "$STOCK" ]] && break || break   # parsed fine, so empty really means no stock
+    fi
+  fi
+  log "inventory query attempt $attempt failed; retrying"
+  sleep 10
+done
+log "configured=$WANT stocked=${STOCK:-none} (zone $ZONE)"
+[[ -n "$STOCK" ]] || die "no stock for $WANT at $ZONE -- if this repeats, check $ART/available_resource_$ZONE.json parses; a failed query must not be read as no-stock"
 save GPU_TYPES_STOCKED "$STOCK"
 GPU_TYPES_JSON=$(echo "$STOCK" | jq -Rc 'split(",")')
 
@@ -99,6 +124,14 @@ fi
 [[ -n "$SG" ]] || die "cannot create or find security group $SG_NAME"
 log "security group $SG"; save SG_ID "$SG"
 
+say "4b. k8s version ACK will actually accept"
+K8S_VERSION=$(aliyun cs describe-kubernetes-version-metadata --biz-region "$REGION" \
+  --cluster-type ManagedKubernetes --region "$REGION" 2>/dev/null \
+  | jq -r 'if type=="array" then .[0].version else .[keys[0]] end')
+[[ -n "$K8S_VERSION" && "$K8S_VERSION" != "null" ]] || die "cannot query supported k8s versions"
+log "using kubernetes $K8S_VERSION"
+save K8S_VERSION "$K8S_VERSION"
+
 say "5. ACK cluster $CLUSTER_NAME"
 CLUSTER_ID=$(load CLUSTER_ID)
 if [[ -z "$CLUSTER_ID" ]]; then
@@ -108,6 +141,9 @@ fi
 if [[ -n "$CLUSTER_ID" ]]; then
   log "cluster $CLUSTER_ID already exists, reusing"
 else
+  # K8S_VERSION is queried from the API, not hardcoded: ACK only creates clusters
+  # on its recent versions and a stale literal fails with
+  # ExtendedSupportPolicyRequired.
   OUT=$(aliyun cs create-cluster \
     --addons name=metrics-server \
     --addons name=coredns \
@@ -121,7 +157,7 @@ else
     --deletion-protection false \
     --endpoint-public-access true \
     --ip-stack ipv4 \
-    --kubernetes-version 1.34.3-aliyun.1 \
+    --kubernetes-version "$K8S_VERSION" \
     --name "$CLUSTER_NAME" \
     --pod-vswitch-ids "$VSW_POD" \
     --biz-region-id "$REGION" \
@@ -214,10 +250,22 @@ mk_pool() {  # mk_pool <name> <instance-types-json> <data-disk-GiB> [snapshot]
 POOL_GPU=$(mk_pool vla-gpu-np "$GPU_TYPES_JSON" 200) \
   || die "gpu node pool creation failed (see artifacts/nodepool_vla-gpu-np.json)"
 [[ -n "$POOL_GPU" ]] || die "gpu node pool id empty"
+# --kubernetes-config alone. Passing --nodepool-info in the same call rewrites the
+# whole node-pool spec and silently drops the labels/taints, which the GPU Job then
+# fails to match. Verify instead of trusting the exit code.
 aliyun cs modify-cluster-node-pool --cluster-id "$CLUSTER_ID" --nodepool-id "$POOL_GPU" \
-  --nodepool-info "{\"name\":\"vla-gpu-np\",\"type\":\"ess\",\"resource_group_id\":\"$RG\"}" \
-  --kubernetes-config '{"runtime":"containerd","runtime_version":"2.3.4","unschedulable":false,"labels":[{"key":"vla-role","value":"gpu"}],"taints":[{"key":"nvidia.com/gpu","value":"present","effect":"NoSchedule"}]}' \
-  --region "$REGION" >/dev/null 2>&1 || log "WARN: could not patch gpu pool labels/taints"
+  --kubernetes-config '{"labels":[{"key":"vla-role","value":"gpu"}],"taints":[{"key":"nvidia.com/gpu","value":"present","effect":"NoSchedule"}]}' \
+  --region "$REGION" >/dev/null 2>&1
+sleep 8
+GPU_LABELS=$(aliyun cs describe-cluster-node-pool-detail --cluster-id "$CLUSTER_ID" \
+             --nodepool-id "$POOL_GPU" --region "$REGION" 2>/dev/null \
+             | jq -r '[.kubernetes_config.labels[]?.key]|join(",")')
+GPU_TAINTS=$(aliyun cs describe-cluster-node-pool-detail --cluster-id "$CLUSTER_ID" \
+             --nodepool-id "$POOL_GPU" --region "$REGION" 2>/dev/null \
+             | jq -r '[.kubernetes_config.taints[]?.key]|join(",")')
+log "gpu pool labels=[$GPU_LABELS] taints=[$GPU_TAINTS]"
+[[ "$GPU_LABELS" == *vla-role* && "$GPU_TAINTS" == *nvidia.com/gpu* ]] \
+  || die "gpu pool label/taint patch did not stick (labels=[$GPU_LABELS] taints=[$GPU_TAINTS])"
 log "gpu node pool $POOL_GPU"; save POOL_GPU "$POOL_GPU"
 
 # CPU pool for the headless preflight probe: a preflight mistake then costs
