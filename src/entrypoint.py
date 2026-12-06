@@ -90,7 +90,7 @@ def mode_preflight() -> int:
         return f"imageio mp4 writer ok ({sz} bytes smoke file)"
 
     def _model():
-        d = os.path.join(data_dir, config.MODEL_SUBDIR)
+        d = os.path.join(data_dir, "model")
         meta = json.load(open(os.path.join(d, "config.json")))
         idx = json.load(open(os.path.join(d, "model.safetensors.index.json")))
         shards = sorted({v for v in idx["weight_map"].values()})
@@ -102,7 +102,7 @@ def mode_preflight() -> int:
                 f"{len(shards)} shards {total/1e9:.1f}GB norm_keys={list(meta['norm_stats'])}")
 
     def _assets():
-        a = os.path.join(data_dir, config.ASSETS_SUBDIR)
+        a = os.path.join(data_dir, "assets")
         need = ["articulated_objects", "stable_scanned_objects",
                 "turbosquid_objects", "stable_hope_objects"]
         miss = [x for x in need if not os.path.isdir(os.path.join(a, x))]

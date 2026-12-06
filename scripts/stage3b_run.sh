@@ -65,14 +65,26 @@ K -n "$NS" create secret generic oss-ak \
 # region. The secret must carry an entry for BOTH hostnames: a pull that names a
 # host absent from the secret fails `authorization failed` even though the other
 # host works.
-for host in "test-acr-business-registry-vpc.$REGION.cr.aliyuncs.com" \
-            "test-acr-business-registry.$REGION.cr.aliyuncs.com"; do
-  K -n "$NS" create secret docker-registry acr-cred \
-    --docker-server="$host" --docker-username="$ACR_USER" --docker-password="$ACR_PASS" \
-    --dry-run=client -o yaml 2>/dev/null | K apply -f - >/dev/null 2>&1 \
-    || die "cannot create pull secret for $host"
+# ONE secret carrying both hostnames. `create secret docker-registry` writes a
+# single-entry .dockerconfigjson, so creating it once per host means the second
+# apply overwrites the first -- and the kubelet then fails the pull it needs with
+# `insufficient_scope: authorization failed`, which looks like a permissions
+# problem rather than a missing key.
+AUTH=$(printf '%s:%s' "$ACR_USER" "$ACR_PASS" | base64 -w0)
+# kubectl base64-encodes the literal itself; pre-encoding it here stores raw JSON
+# as the value and the API server rejects it as invalid .dockerconfigjson
+DOCKERCFG=$(printf '{"auths":{"test-acr-business-registry-vpc.%s.cr.aliyuncs.com":{"auth":"%s"},"test-acr-business-registry.%s.cr.aliyuncs.com":{"auth":"%s"}}}' \
+            "$REGION" "$AUTH" "$REGION" "$AUTH")
+K -n "$NS" create secret generic acr-cred --type=kubernetes.io/dockerconfigjson \
+  --from-literal=.dockerconfigjson="$DOCKERCFG" \
+  --dry-run=client -o yaml 2>/dev/null | K apply -f - >/dev/null 2>&1 \
+  || die "cannot create acr-cred secret"
+# verify both hosts really are in the stored secret before any pod depends on it
+STORED=$(K -n "$NS" get secret acr-cred -o jsonpath='{.data.\.dockerconfigjson}' | base64 -d)
+for h in "test-acr-business-registry-vpc.$REGION" "test-acr-business-registry.$REGION"; do
+  echo "$STORED" | grep -q "$h" || die "acr-cred is missing an entry for $h"
 done
-log "oss-ak + acr-cred written"
+log "oss-ak + acr-cred written (both registry hosts)"
 K apply -f "$ROOT/k8s/gen/01_volumes.yaml" 2>&1 | sed 's/^/  /'
 for pvc in pv-input pv-output; do
   PH=""

@@ -36,8 +36,11 @@ ACR_HOST_PUB = C.ACR_REGISTRY
 
 def _pv(name: str, path: str, read_only: bool) -> str:
     mode = "ReadOnlyMany" if read_only else "ReadWriteMany"
+    # ossfs 1.0 understands only these. `close_to_open` is an ossfs2-only option and
+    # makes the mount fail with `fuse: unknown option`, which surfaces as a Pod stuck
+    # in ContainerCreating -- not as a mount error anyone reads.
     opts = ("-o max_stat_cache_size=100000 -o allow_other"
-            if read_only else "-o close_to_open=false -o allow_other")
+            if read_only else "-o allow_other")
     return f"""---
 apiVersion: v1
 kind: PersistentVolume
