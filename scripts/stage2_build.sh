@@ -43,9 +43,22 @@ say "1. base image satisfies strategy.pull_base_image (already mirrored)"
 # Direct lookup by name. Listing the namespace and filtering client-side reads a
 # partial page as "repo missing" -- the list API returned 6 of 6 repos on one call
 # and an incomplete page on another, which failed this check for a repo that exists.
-BASE_REPO=$(aliyun cr list-repository --instance-id "$ACR_INSTANCE" --repo-name test \
-            --repo-namespace-name test-llm-compressor --region "$REGION" 2>/dev/null \
-            | jq -r '.Repositories[]?|select(.RepoName=="test")|.RepoId' | head -1)
+# Every ACR list call here is retried: these endpoints intermittently answer with
+# an empty page, and an empty page read as "repo missing" blocks a build that would
+# have worked. Only repeated empties are treated as a real absence.
+cr_repo_id() {
+  local name="$1" out="" i
+  for i in 1 2 3 4 5; do
+    out=$(aliyun cr list-repository --instance-id "$ACR_INSTANCE" --repo-name "$name" \
+          --repo-namespace-name test-llm-compressor --region "$REGION" 2>/dev/null \
+          | jq -r --arg n "$name" '.Repositories[]?|select(.RepoName==$n)|.RepoId' | head -1)
+    [[ -n "$out" ]] && { echo "$out"; return 0; }
+    log "repo $name: empty read (attempt $i), retrying"
+    sleep 6
+  done
+  return 1
+}
+BASE_REPO=$(cr_repo_id test) || true
 [[ -n "$BASE_REPO" ]] || die "repo test-llm-compressor/test not found"
 # The CR list APIs intermittently return a partial page; a single empty read then
 # looks like "tag missing" and blocks a build that would have worked. Retry, and
