@@ -47,9 +47,19 @@ BASE_REPO=$(aliyun cr list-repository --instance-id "$ACR_INSTANCE" --repo-name 
             --repo-namespace-name test-llm-compressor --region "$REGION" 2>/dev/null \
             | jq -r '.Repositories[]?|select(.RepoName=="test")|.RepoId' | head -1)
 [[ -n "$BASE_REPO" ]] || die "repo test-llm-compressor/test not found"
-BASE_DIGEST=$(aliyun cr list-repo-tag --instance-id "$ACR_INSTANCE" --repo-id "$BASE_REPO" \
-              --region "$REGION" 2>/dev/null | jq -r '.Images[]?|select(.Tag=="v0.34.0")|.Digest')
-[[ -n "$BASE_DIGEST" ]] || die "base tag v0.34.0 missing from test-llm-compressor/test"
+# The CR list APIs intermittently return a partial page; a single empty read then
+# looks like "tag missing" and blocks a build that would have worked. Retry, and
+# only conclude absence after several consecutive empty answers.
+BASE_DIGEST=""
+for i in 1 2 3 4 5; do
+  BASE_DIGEST=$(aliyun cr list-repo-tag --instance-id "$ACR_INSTANCE" --repo-id "$BASE_REPO" \
+                --region "$REGION" --page-size 100 2>/dev/null \
+                | jq -r '.Images[]?|select(.Tag=="v0.34.0")|.Digest' | head -1)
+  [[ -n "$BASE_DIGEST" ]] && break
+  log "base tag read attempt $i returned empty; retrying"
+  sleep 6
+done
+[[ -n "$BASE_DIGEST" ]] || die "base tag v0.34.0 missing from test-llm-compressor/test (5 reads)"
 log "base test-llm-compressor/test:v0.34.0 digest=$BASE_DIGEST"
 row "base image" "test-llm-compressor/test:v0.34.0"
 row "base digest" "$BASE_DIGEST"
