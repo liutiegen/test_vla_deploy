@@ -148,6 +148,22 @@ for sg in $(aliyun ecs describe-security-groups --biz-region-id "$REGION" --regi
   row "security group $sg" "deleted"
 done
 
+say "3b. ESS stragglers: an ECS that survived its pool's scale-in"
+# Scaling a pool to desired=0 does not delete the instance: ESS leaves it Running
+# with DeletionProtection=true, and it keeps billing. Name-scoped so shared
+# resources are never touched.
+for iid in $(aliyun ecs describe-instances --biz-region-id "$REGION" --region "$REGION" \
+               --page-size 100 2>/dev/null \
+             | jq -r --arg rg "$RG" '.Instances.Instance[]?|select(.ResourceGroupId==$rg)
+                 |select(.InstanceName|test("k8s-for-cs|^vla-"))|.InstanceId'); do
+  aliyun ecs modify-instance-attribute --instance-id "$iid" --region "$REGION" \
+    --deletion-protection false >/dev/null 2>&1
+  aliyun ecs delete-instance --instance-id "$iid" --biz-force true --force-stop true \
+    --region "$REGION" >/dev/null 2>&1
+  log "deleted straggler $iid"
+  row "straggler $iid" "deleted"
+done
+
 say "4. verification - the only numbers that matter"
 sleep 10
 ECS_LEFT=$(aliyun ecs describe-instances --biz-region-id "$REGION" --region "$REGION" --page-size 100 2>/dev/null \
