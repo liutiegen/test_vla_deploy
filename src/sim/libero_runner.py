@@ -149,6 +149,30 @@ def build_env(task, resolution: int = 256):
     return env
 
 
+def normalize_gripper_action(action: np.ndarray, binarize: bool = True) -> np.ndarray:
+    """Gripper from [0,1] to [-1,+1], then binarize.
+
+    The dataset wrapper standardises the gripper channel to [0,1] while every other
+    dimension is already in [-1,1]; LIBERO expects the robot convention. Skipping
+    this leaves the jaw permanently at one extreme -- the rollout looks like it is
+    moving (the arm is) but it can never close on an object, which reads as a 0%
+    success rate rather than as an error.
+    """
+    low, high = 0.0, 1.0
+    action = np.array(action, dtype=np.float64, copy=True)
+    action[..., 6] = 2 * (action[..., 6] - low) / (high - low) - 1
+    if binarize:
+        action[..., 6] = np.sign(action[..., 6])
+    return action
+
+
+def invert_gripper_action(action: np.ndarray) -> np.ndarray:
+    """LIBERO is -1 = open, +1 = close; the RLDS loader aligns to 0 = close."""
+    action = np.array(action, dtype=np.float64, copy=True)
+    action[..., 6] = action[..., 6] * -1.0
+    return action
+
+
 def preprocess_image(img: np.ndarray, size: int = 224, center_crop: bool = True) -> np.ndarray:
     """Agent-view -> model input, matching OpenVLA's training distribution.
 
@@ -251,6 +275,10 @@ def run_suite(policy: Policy, *, task_suite_name: str, num_trials: int,
                     action = np.asarray(policy.act(img, instruction), dtype=np.float64)
                     if action.shape != (7,):
                         raise ValueError(f"policy returned action {action.shape}, expected (7,)")
+                    # both are part of the action contract, not cosmetic: without the
+                    # binarise+invert the jaw never flips and nothing can be grasped
+                    action = normalize_gripper_action(action, binarize=True)
+                    action = invert_gripper_action(action)
                     acts.append([round(float(x), 5) for x in action])
 
                     obs, _reward, done, _info = env.step(action.tolist())
