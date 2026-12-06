@@ -134,10 +134,16 @@ for vid in $(aliyun vpc describe-vswitches --biz-region-id "$REGION" --region "$
           log "  snat $entry removed"
         done
   done
-  aliyun vpc delete-vswitch --biz-region-id "$REGION" --region "$REGION" \
-    --vswitch-id "$vid" >/dev/null 2>&1
-  log "vswitch $vid deleted"
-  row "vswitch $vid" "deleted"
+  # deletion is asynchronous and can fail while the cluster's SNAT entry lingers;
+  # reporting "deleted" from the exit code alone is exactly how a teardown lies
+  if aliyun vpc delete-vswitch --biz-region-id "$REGION" --region "$REGION" \
+       --vswitch-id "$vid" >/dev/null 2>&1; then
+    log "vswitch $vid delete requested"
+    row "vswitch $vid" "delete requested"
+  else
+    log "vswitch $vid delete FAILED (still referenced?)"
+    row "vswitch $vid" "**delete failed**"
+  fi
 done
 for sg in $(aliyun ecs describe-security-groups --biz-region-id "$REGION" --region "$REGION" \
               --page-size 100 2>/dev/null \
@@ -165,7 +171,8 @@ for iid in $(aliyun ecs describe-instances --biz-region-id "$REGION" --region "$
 done
 
 say "4. verification - the only numbers that matter"
-sleep 10
+# vSwitch deletion is asynchronous; count after it has had a chance to land
+sleep 30
 ECS_LEFT=$(aliyun ecs describe-instances --biz-region-id "$REGION" --region "$REGION" --page-size 100 2>/dev/null \
            | jq -r --arg rg "$RG" '[.Instances.Instance[]?|select(.ResourceGroupId==$rg)]|length')
 GPU_LEFT=$(aliyun ecs describe-instances --biz-region-id "$REGION" --region "$REGION" --page-size 100 2>/dev/null \
