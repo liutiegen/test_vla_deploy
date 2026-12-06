@@ -72,9 +72,19 @@ for cid in $(aliyun cs describe-clusters-v1 --region "$REGION" 2>/dev/null \
   fi
   for pool in $(aliyun cs describe-cluster-node-pools --cluster-id "$cid" --region "$REGION" 2>/dev/null \
                  | jq -r '.nodepools[]?.nodepool_info.nodepool_id'); do
-    aliyun cs scale-cluster-node-pool --cluster-id "$cid" --nodepool-id "$pool" \
-      --count 0 --region "$REGION" >/dev/null 2>&1
-    log "  pool $pool -> 0"
+    # --count is a DELTA: 0 is ignored and returns success, leaving nodes billing.
+    cur=$(aliyun cs describe-cluster-node-pool-detail --cluster-id "$cid" \
+          --nodepool-id "$pool" --region "$REGION" 2>/dev/null \
+          | jq -r '.status.desired_nodes // 0')
+    if [[ "$cur" =~ ^[0-9]+$ ]] && (( cur > 0 )); then
+      aliyun cs scale-cluster-node-pool --cluster-id "$cid" --nodepool-id "$pool" \
+        --count "-$cur" --region "$REGION" >/dev/null 2>&1
+      log "  pool $pool: -$cur"
+    else
+      aliyun cs scale-cluster-node-pool --cluster-id "$cid" --nodepool-id "$pool" \
+        --count 0 --region "$REGION" >/dev/null 2>&1
+      log "  pool $pool already at 0"
+    fi
     row "pool $pool" "scaled to 0"
   done
   # desired_size=0 is NOT a released instance: the ESS ECS keeps billing until

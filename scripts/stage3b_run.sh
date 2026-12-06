@@ -40,6 +40,29 @@ die()  { printf '\033[31mFAIL: %s\033[0m\n' "$*" >&2
          bash "$NOTIFY" "[vla/stage3b] FAILED: $*" >/dev/null 2>&1; exit 1; }
 K() { kubectl --kubeconfig "$KUBECONFIG_PATH" "$@"; }
 
+# `--count N` on scale-cluster-node-pool is a DELTA, not a target: 0 is treated as
+# unset and returns a success task while nothing changes. Scale by -current.
+scale_pool_down() {
+  local pool="$1" guard=0 cur out task
+  while (( guard++ < 12 )); do
+    cur=$(aliyun cs describe-cluster-node-pool-detail --cluster-id "$CLUSTER_ID" \
+          --nodepool-id "$pool" --region "$REGION" 2>/dev/null \
+          | jq -r '.status.desired_nodes // 0')
+    [[ "$cur" =~ ^[0-9]+$ ]] || { sleep 10; continue; }
+    (( cur == 0 )) && return 0
+    out=$(aliyun cs scale-cluster-node-pool --cluster-id "$CLUSTER_ID" --nodepool-id "$pool" \
+          --count "-$cur" --region "$REGION" 2>&1)
+    task=$(echo "$out" | jq -r '.task_id // empty' 2>/dev/null)
+    log "pool $pool: scaling -$cur (task ${task:-none})"
+    [[ -n "$task" ]] && bash "$ROOT/scripts/lib/WaitTask.sh" \
+      --repeat-command "aliyun cs describe-task-info --task-id $task --region $REGION" \
+      --condition '"state": *"fail"|"state": *"success"' \
+      --poll-interval 15 --max-time 1200 >/dev/null 2>&1
+    sleep 15
+  done
+  return 1
+}
+
 wait_job() {  # wait_job <name> <timeout_s>; echoes Succeeded|Failed|Timeout
   local name="$1" tmo="${2:-3600}" st=""
   for _ in $(seq 1 $(( tmo / 10 ))); do
@@ -128,8 +151,7 @@ K -n "$NS" get pod -l job-name=vla-probe -o jsonpath='{.items[0].metadata.name}'
        "$ART/preflight.json" >/dev/null 2>&1 && log "preflight.json collected"
 
 say "4. release the CPU node (its job is done)"
-aliyun cs scale-cluster-node-pool --cluster-id "$CLUSTER_ID" --nodepool-id "$POOL_CPU" \
-  --count 0 --region "$REGION" >/dev/null 2>&1 && log "cpu pool -> 0"
+scale_pool_down "$POOL_CPU" && log "cpu pool released"
 
 say "5. scale the GPU pool to 1 (billing starts here)"
 aliyun cs scale-cluster-node-pool --cluster-id "$CLUSTER_ID" --nodepool-id "$POOL_GPU" \
@@ -156,13 +178,11 @@ ST=$(wait_job vla-gpu-probe 2400)
 K -n "$NS" logs -l job-name=vla-gpu-probe --tail=400 2>/dev/null | sed 's/^/    /' | tee "$ART/gpu_probe.log"
 if [[ "$ST" != "Succeeded" ]]; then
   # the expensive failure: release the GPU immediately, then report
-  aliyun cs scale-cluster-node-pool --cluster-id "$CLUSTER_ID" --nodepool-id "$POOL_GPU" \
-    --count 0 --region "$REGION" >/dev/null 2>&1
+  scale_pool_down "$POOL_GPU"
   die "gpu probe $ST (GPU released); see artifacts/gpu_probe.log"
 fi
 grep -q 'PROBE_RESULT:PASS' "$ART/gpu_probe.log" || {
-  aliyun cs scale-cluster-node-pool --cluster-id "$CLUSTER_ID" --nodepool-id "$POOL_GPU" \
-    --count 0 --region "$REGION" >/dev/null 2>&1
+  scale_pool_down "$POOL_GPU"
   die "gpu probe ran but did not report PASS (GPU released)"
 }
 log "gpu probe PASSED"

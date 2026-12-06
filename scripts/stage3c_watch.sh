@@ -24,6 +24,32 @@ POOL_GPU="${POOL_GPU:-$(load POOL_GPU)}"
   echo "stage3a must run first" >&2; exit 1; }
 
 say() { printf '\n\033[36m== %s ==\033[0m\n' "$*"; }
+
+# `scale-cluster-node-pool --count N` is a DELTA, not a target. `--count 0` is
+# treated as "not specified" and returns a success task without touching anything,
+# so a teardown that "succeeded" leaves the GPU billing. Scale down by the number
+# of nodes actually present, then confirm the pool really reached zero.
+scale_pool_down() {
+  local pool="$1" guard=0 cur out task
+  while (( guard++ < 12 )); do
+    cur=$(aliyun cs describe-cluster-node-pool-detail --cluster-id "$CLUSTER_ID" \
+          --nodepool-id "$pool" --region "$REGION" 2>/dev/null \
+          | jq -r '.status.desired_nodes // 0')
+    [[ "$cur" =~ ^[0-9]+$ ]] || { sleep 10; continue; }
+    (( cur == 0 )) && { log "pool $pool desired=0"; return 0; }
+    out=$(aliyun cs scale-cluster-node-pool --cluster-id "$CLUSTER_ID" --nodepool-id "$pool" \
+          --count "-$cur" --region "$REGION" 2>&1)
+    task=$(echo "$out" | jq -r '.task_id // empty' 2>/dev/null)
+    log "pool $pool: scaling -$cur (task ${task:-none})"
+    [[ -n "$task" ]] && bash "$ROOT/scripts/lib/WaitTask.sh" \
+      --repeat-command "aliyun cs describe-task-info --task-id $task --region $REGION" \
+      --condition '"state": *"fail"|"state": *"success"' \
+      --poll-interval 15 --max-time 1200 >/dev/null 2>&1
+    sleep 15
+  done
+  log "WARN: pool $pool did not reach zero"
+  return 1
+}
 log() { echo "  $*"; }
 K() { kubectl --kubeconfig "$KUBECONFIG_PATH" "$@"; }
 
@@ -33,8 +59,7 @@ release_gpu() {
   K -n "$NS" delete job vla-rollout --ignore-not-found >/dev/null 2>&1
   K -n "$NS" delete job vla-gpu-probe --ignore-not-found >/dev/null 2>&1
   K -n "$NS" delete pods --all --field-selector=status.phase=Succeeded --ignore-not-found >/dev/null 2>&1
-  aliyun cs scale-cluster-node-pool --cluster-id "$CLUSTER_ID" --nodepool-id "$POOL_GPU" \
-    --count 0 --region "$REGION" >/dev/null 2>&1
+  scale_pool_down "$POOL_GPU"
   # desired_size=0 is not a released instance; the ESS ECS keeps billing
   for i in $(seq 1 30); do
     LEFT=$(K get nodes -o json 2>/dev/null \
