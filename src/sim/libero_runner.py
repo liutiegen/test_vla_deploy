@@ -101,6 +101,28 @@ def _write_libero_config(assets_dir: str, config_dir: str) -> str:
     with open(cfg_path, "w") as f:
         yaml.dump(paths, f)
     os.environ["LIBERO_CONFIG_PATH"] = config_dir
+
+    # The "assets" key above is only read by get_libero_path(); the asset lookup
+    # used at env-construction time is get_assets_path(), which ignores the config
+    # entirely: it checks <pkg>/libero/assets, and if that is missing it tries to
+    # download from the Hub (impossible in this offline cluster) and finally
+    # returns the local path anyway -- so the env fails later with a
+    # FileNotFoundError on .../site-packages/libero/libero/assets/scenes/*.xml.
+    # Point the package's own assets directory at the staged tree.
+    pkg_assets = os.path.join(root, "assets")
+    if os.path.abspath(pkg_assets) != os.path.abspath(assets_dir) and os.path.isdir(assets_dir):
+        if not os.path.exists(pkg_assets):
+            try:
+                os.symlink(assets_dir, pkg_assets, target_is_directory=True)
+                log(f"linked {pkg_assets} -> {assets_dir}")
+            except OSError as exc:
+                log(f"could not link package assets dir: {exc}")
+        elif os.path.islink(pkg_assets):
+            log(f"package assets already linked -> {os.readlink(pkg_assets)}")
+    if not os.path.isdir(os.path.join(pkg_assets, "scenes")):
+        raise FileNotFoundError(
+            f"{pkg_assets}/scenes is missing; LIBERO asset lookup will fail "
+            f"(staged assets at {assets_dir})")
     log(f"libero config -> {cfg_path} (assets={assets_dir}, "
         f"bddl_exists={os.path.isdir(paths['bddl_files'])})")
     if not os.path.isdir(paths["bddl_files"]):
